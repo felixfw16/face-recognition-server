@@ -12,6 +12,13 @@ class FaceCreate(BaseModel):
     embedding: List[float] = Field(..., min_items=10)
 
 
+class FaceImageCreate(BaseModel):
+    name: str
+    role: PersonRole
+    company: Optional[str] = None
+    image_base64: str
+
+
 class FaceResponse(BaseModel):
     id: int
     name: str

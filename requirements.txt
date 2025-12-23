@@ -5,3 +5,5 @@ python-dotenv==1.0.0
 pydantic==2.6.4
 numpy==1.26.4
 requests==2.31.0
+opencv-python==4.8.1.78
+insightface==0.7.3

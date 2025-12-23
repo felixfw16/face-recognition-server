@@ -1,6 +1,8 @@
+import base64
 import os
 from typing import Optional, Tuple, Type
 
+import cv2
 import numpy as np
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
@@ -10,12 +12,16 @@ from sqlalchemy.orm import Session
 from database import SessionLocal, engine
 from embedding_utils import cosine_similarity, decode_embedding, encode_embedding
 from models import AccessLog, Base, FaceEmbedding, Person, PersonRole
-from schemas import FaceCreate, VerifyRequest
+from schemas import FaceCreate, FaceImageCreate, VerifyRequest
+
+_face_app = None
 
 load_dotenv()
 
 API_SECRET = os.getenv("API_SECRET", "dev-secret")
 SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.55"))
+MODEL_NAME = os.getenv("MODEL_NAME", "buffalo_l")
+DET_SIZE = int(os.getenv("DET_SIZE", "320"))
 
 Base.metadata.create_all(bind=engine)
 
@@ -53,6 +59,36 @@ def _best_match_for_role(db: Session, role: PersonRole, probe: np.ndarray) -> Tu
     return best_person, best_score if best_score >= 0 else None
 
 
+def _get_face_app():
+    global _face_app
+    if _face_app is None:
+        from insightface.app import FaceAnalysis
+
+        _face_app = FaceAnalysis(name=MODEL_NAME)
+        _face_app.prepare(ctx_id=-1, det_size=(DET_SIZE, DET_SIZE))
+    return _face_app
+
+
+def _embedding_from_base64(img_b64: str) -> Optional[np.ndarray]:
+    try:
+        data = base64.b64decode(img_b64)
+        arr = np.frombuffer(data, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        app = _get_face_app()
+        faces = app.get(frame)
+        if not faces:
+            return None
+        face = max(faces, key=lambda f: f.bbox[2] * f.bbox[3])
+        emb = face.normed_embedding
+        if emb is None or emb.size == 0:
+            return None
+        return emb.astype(np.float32)
+    except Exception:
+        return None
+
+
 @app.post("/faces")
 def add_face():
     err = _require_secret(request.args.get("secret"))
@@ -81,6 +117,46 @@ def add_face():
                 "role": person.role.value,
                 "company": person.company,
             }),
+            201,
+        )
+    finally:
+        db.close()
+
+
+@app.post("/faces/image")
+def add_face_image():
+    err = _require_secret(request.args.get("secret"))
+    if err:
+        return err
+
+    data, error = _parse_body(FaceImageCreate)
+    if error:
+        return error
+
+    embedding = _embedding_from_base64(data.image_base64)
+    if embedding is None:
+        return jsonify({"detail": "Gagal ekstrak wajah dari image_base64"}), 400
+
+    db = SessionLocal()
+    try:
+        person = Person(name=data.name, role=data.role, company=data.company)
+        db.add(person)
+        db.flush()
+
+        blob = encode_embedding(embedding.tolist())
+        db.add(FaceEmbedding(person_id=person.id, embedding=blob, dim=embedding.size))
+        db.commit()
+        db.refresh(person)
+
+        return (
+            jsonify(
+                {
+                    "id": person.id,
+                    "name": person.name,
+                    "role": person.role.value,
+                    "company": person.company,
+                }
+            ),
             201,
         )
     finally:
